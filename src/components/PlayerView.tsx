@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
   Check,
   ExternalLink,
+  Maximize2,
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -78,6 +79,7 @@ export function PlayerView({
 
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
     setDetails(item);
@@ -127,6 +129,32 @@ export function PlayerView({
     }
     url.searchParams.set('p', provider);
     openExternalUrl(url.toString());
+  };
+
+  const handleFullscreen = () => {
+    const iframe = iframeRef.current as
+      | (HTMLIFrameElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        })
+      | null;
+
+    // Call requestFullscreen() synchronously first while the user gesture is still valid
+    if (iframe?.requestFullscreen) {
+      Promise.resolve(iframe.requestFullscreen()).catch(() => {});
+    } else if (iframe?.webkitRequestFullscreen) {
+      Promise.resolve(iframe.webkitRequestFullscreen()).catch(() => {});
+    }
+
+    // Do secondary work after triggering fullscreen
+    try {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (mode: string) => Promise<void>;
+      };
+      orientation?.lock?.('landscape')?.catch?.(() => {});
+    } catch {
+      // Orientation lock is not supported in all WebViews
+    }
+    hapticImpact('light');
   };
 
   const availableProviders = useMemo(() => getAvailableProviders(details), [details]);
@@ -221,6 +249,7 @@ export function PlayerView({
               </div>
             )}
             <iframe
+              ref={iframeRef}
               key={`${streamUrl}:${reloadNonce}`}
               src={streamUrl}
               title={`${details.title} video player`}
@@ -279,11 +308,22 @@ export function PlayerView({
 
           {/* Utility Actions */}
           <div className="flex flex-wrap items-center gap-2">
+            {streamUrl && (
+              <button
+                type="button"
+                onClick={handleFullscreen}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] whitespace-nowrap shrink-0"
+              >
+                <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Fullscreen
+              </button>
+            )}
+
             {inTelegram && streamUrl && (
               <button
                 type="button"
                 onClick={handleOpenInBrowser}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#09090b] px-3.5 text-[13px] font-medium text-white transition-colors hover:border-white/30 hover:bg-white/[0.06] whitespace-nowrap shrink-0"
               >
                 <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                 Open in Browser
