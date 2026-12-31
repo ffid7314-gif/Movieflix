@@ -1,0 +1,6 @@
+{
+  "name": "ReelDrop",
+  "description": "A Telegram Mini App for discovering and streaming movies and TV series with IMDb posters and multi-server playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
