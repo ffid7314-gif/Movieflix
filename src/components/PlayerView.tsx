@@ -1,833 +1,519 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bookmark, Compass, Home, Link2, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  Bookmark,
+  Check,
+  ExternalLink,
+  RefreshCw,
+  SlidersHorizontal,
+} from 'lucide-react';
 import type {
   IdPreference,
   MediaItem,
+  SeasonInfo,
   StreamProviderId,
-  WatchHistoryEntry,
-} from './types/media';
+} from '../types/media';
+import { fetchMediaDetails } from '../lib/catalog';
 import {
-  HERO_FEATURED_KEYS,
-  SEED_MEDIA,
-  fetchLatestMovies,
-  fetchTopRatedCatalog,
-  fetchTrendingCatalog,
-} from './lib/catalog';
+  buildStreamUrl,
+  getAvailableProviders,
+  getDefaultProvider,
+  resolvePreferredId,
+} from '../lib/providers';
 import {
-  loadHistory,
-  loadWatchedEpisodes,
-  loadWatchlist,
-  markEpisodeWatched,
-  recordWatchEntry,
-  saveHistory,
-  saveWatchlist,
-} from './lib/storage';
-import { hapticImpact, hapticSelect, initTelegramApp } from './lib/telegram';
-import { getProviderLabel } from './lib/providers';
-import { HeroBanner } from './components/HeroBanner';
-import { MediaCard } from './components/MediaCard';
-import { PlayerView } from './components/PlayerView';
-import { SearchView } from './components/SearchView';
-import { DirectStreamView } from './components/DirectStreamView';
-import { SavedView } from './components/SavedView';
-import { Pagination } from './components/Pagination';
+  bindTelegramBackButton,
+  hapticImpact,
+  hapticSelect,
+  isTelegramEnvironment,
+  openExternalUrl,
+  unlockTelegramOrientation,
+} from '../lib/telegram';
+import { PosterImage } from './PosterImage';
 
-const PAGE_SIZE = 10;
-
-type AppRoute = 'discover' | 'movies' | 'tv' | 'search' | 'saved' | 'direct';
-
-interface ActivePlayback {
+interface PlayerViewProps {
   item: MediaItem;
-  season: number;
-  episode: number;
-  provider?: StreamProviderId;
-  idPref?: IdPreference;
+  initialSeason?: number;
+  initialEpisode?: number;
+  initialProvider?: StreamProviderId;
+  initialIdPref?: IdPreference;
+  isSaved: boolean;
+  watchedCodes: string[];
+  onBack: () => void;
+  onToggleSave: (item: MediaItem) => void;
+  onPlaybackChange: (
+    item: MediaItem,
+    season: number,
+    episode: number,
+    provider: StreamProviderId,
+    idPref: IdPreference
+  ) => void;
 }
 
-function mergeCatalog(seed: MediaItem[], live: MediaItem[]): MediaItem[] {
-  const map = new Map<string, MediaItem>();
-  for (const item of seed) {
-    const key = item.imdbId ? `${item.type}:${item.imdbId}` : item.key;
-    map.set(key, item);
-  }
-  for (const item of live) {
-    const key = item.imdbId ? `${item.type}:${item.imdbId}` : item.key;
-    const prev = map.get(key);
-    if (prev) {
-      map.set(key, {
-        ...prev,
-        ...item,
-        tmdbId: prev.tmdbId ?? item.tmdbId,
-        backdrop: item.backdrop ?? prev.backdrop,
-        overview:
-          item.overview && item.overview !== 'No synopsis available yet.'
-            ? item.overview
-            : prev.overview,
-      });
-    } else {
-      map.set(key, item);
-    }
-  }
-  return Array.from(map.values());
-}
+export function PlayerView({
+  item,
+  initialSeason = 1,
+  initialEpisode = 1,
+  initialProvider,
+  initialIdPref,
+  isSaved,
+  watchedCodes,
+  onBack,
+  onToggleSave,
+  onPlaybackChange,
+}: PlayerViewProps) {
+  const [details, setDetails] = useState<MediaItem>(item);
+  const [seasons, setSeasons] = useState<SeasonInfo[]>([]);
+  const [loadingDetails, setLoadingDetails] = useState(true);
 
-const DISCLAIMER_TEXT =
-  '⚠️ᴅɪsᴄʟᴀɪᴍᴇʀ:- ᴡᴇ ᴅᴏɴᴏᴛ ᴜᴘʟᴏᴀᴅ / ᴅᴏᴡɴʟᴏᴀᴅ ᴍᴏᴠɪᴇs / ᴅʀᴀᴍᴀ / sᴏɴɢs, ᴡᴇ ᴘᴏsᴛ ᴛʜᴇ sᴛᴜꜰꜰ ᴛʜᴀᴛ ᴀʀᴇ ᴀʟʀᴇᴀᴅʏ ᴀᴠᴀɪʟᴀʙʟᴇ ᴏɴ ɪɴᴛᴇʀɴᴇᴛ ᴏʀ ᴛᴇʟᴇɢʀᴀᴍ..';
+  const [season, setSeason] = useState(initialSeason);
+  const [episode, setEpisode] = useState(initialEpisode);
+  const [provider, setProvider] = useState<StreamProviderId>(
+    initialProvider ?? getDefaultProvider()
+  );
+  const [idPref, setIdPref] = useState<IdPreference>(
+    initialIdPref ?? (item.imdbId ? 'imdb' : 'tmdb')
+  );
+  const [overrideId, setOverrideId] = useState('');
+  const [showIdInput, setShowIdInput] = useState(false);
 
-export default function App() {
-  const [route, setRoute] = useState<AppRoute>('discover');
-  const [activePlayback, setActivePlayback] = useState<ActivePlayback | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
-
-  const [latestMovies, setLatestMovies] = useState<MediaItem[]>(() =>
-    [...SEED_MEDIA.filter((m) => m.type === 'movie')].sort(
-      (a, b) => Number(b.year || 0) - Number(a.year || 0)
-    )
-  );
-  const [movies, setMovies] = useState<MediaItem[]>(() =>
-    SEED_MEDIA.filter((m) => m.type === 'movie')
-  );
-  const [topRatedMovies, setTopRatedMovies] = useState<MediaItem[]>(() =>
-    [...SEED_MEDIA.filter((m) => m.type === 'movie')].sort(
-      (a, b) => Number(b.rating ?? 0) - Number(a.rating ?? 0)
-    )
-  );
-  const [series, setSeries] = useState<MediaItem[]>(() =>
-    SEED_MEDIA.filter((m) => m.type === 'tv')
-  );
-  const [topRatedSeries, setTopRatedSeries] = useState<MediaItem[]>(() =>
-    [...SEED_MEDIA.filter((m) => m.type === 'tv')].sort(
-      (a, b) => Number(b.rating ?? 0) - Number(a.rating ?? 0)
-    )
-  );
-
-  const [watchlist, setWatchlist] = useState<MediaItem[]>(() => loadWatchlist());
-  const [history, setHistory] = useState<WatchHistoryEntry[]>(() => loadHistory());
-  const [watchedMap, setWatchedMap] = useState<Record<string, string[]>>(() =>
-    loadWatchedEpisodes()
-  );
-
-  const [sortMode, setSortMode] = useState<'trending' | 'rating' | 'newest'>('trending');
-  const [latestPage, setLatestPage] = useState(1);
-  const [trendingPage, setTrendingPage] = useState(1);
-  const [topRatedPage, setTopRatedPage] = useState(1);
-  const [topSeriesPage, setTopSeriesPage] = useState(1);
-  const [categoryPage, setCategoryPage] = useState(1);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [iframeLoaded, setIframeLoaded] = useState(false);
 
   useEffect(() => {
-    setCategoryPage(1);
-  }, [route, sortMode]);
+    setDetails(item);
+    setSeason(initialSeason);
+    setEpisode(initialEpisode);
+    setProvider(initialProvider ?? getDefaultProvider());
+    setIdPref(initialIdPref ?? (item.imdbId ? 'imdb' : 'tmdb'));
+    setOverrideId('');
+    setIframeLoaded(false);
 
-  const scrollToSection = useCallback((id: string) => {
-    const el = document.getElementById(id);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  }, []);
-
-  // Initialize Telegram Mini App SDK once on mount and support browser deep-links
-  useEffect(() => {
-    initTelegramApp();
-
-    const params = new URLSearchParams(window.location.search);
-    const typeParam = params.get('t');
-    const idParam = params.get('id')?.trim() ?? '';
-    if ((typeParam !== 'movie' && typeParam !== 'tv') || !/^(tt\d{5,12}|\d{1,12})$/.test(idParam)) {
-      return;
-    }
-
-    const isImdb = idParam.startsWith('tt');
-    const rawSeason = Number.parseInt(params.get('s') ?? '1', 10);
-    const rawEpisode = Number.parseInt(params.get('e') ?? '1', 10);
-    const season = Number.isFinite(rawSeason) && rawSeason >= 1 && rawSeason <= 999 ? rawSeason : 1;
-    const episode =
-      Number.isFinite(rawEpisode) && rawEpisode >= 1 && rawEpisode <= 999 ? rawEpisode : 1;
-    const providerParam = params.get('p');
-    const provider: StreamProviderId | undefined =
-      providerParam === 'beamcube' || providerParam === 'bingeapi' || providerParam === 'play4u'
-        ? providerParam
-        : undefined;
-
-    const deepLinkItem: MediaItem = {
-      key: `${typeParam}:${idParam}`,
-      type: typeParam,
-      title: idParam,
-      year: '',
-      overview: 'Loading title details…',
-      genres: [],
-      imdbId: isImdb ? idParam : undefined,
-      tmdbId: isImdb ? undefined : idParam,
-    };
-
-    setActivePlayback({
-      item: deepLinkItem,
-      season,
-      episode,
-      provider,
-      idPref: isImdb ? 'imdb' : 'tmdb',
-    });
-    window.history.replaceState({}, '', window.location.pathname);
-  }, []);
-
-  // Hydrate live IMDb catalogs directly preserving IMDb order
-  useEffect(() => {
     const controller = new AbortController();
-
-    fetchLatestMovies(controller.signal).then((live) => {
-      if (!controller.signal.aborted && live.length > 0) {
-        setLatestMovies(live);
-      }
-    });
-
-    fetchTrendingCatalog('movie', controller.signal).then((live) => {
-      if (!controller.signal.aborted && live.length > 0) {
-        setMovies(live);
-      }
-    });
-
-    fetchTopRatedCatalog('movie', controller.signal).then((live) => {
-      if (!controller.signal.aborted && live.length > 0) {
-        setTopRatedMovies(live);
-      }
-    });
-
-    fetchTrendingCatalog('tv', controller.signal).then((live) => {
-      if (!controller.signal.aborted && live.length > 0) {
-        setSeries(live);
-      }
-    });
-
-    fetchTopRatedCatalog('tv', controller.signal).then((live) => {
-      if (!controller.signal.aborted && live.length > 0) {
-        setTopRatedSeries(live);
-      }
-    });
+    setLoadingDetails(true);
+    fetchMediaDetails(item, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setDetails(res.item);
+        setSeasons(res.seasons);
+        if (res.seasons.length > 0 && !res.seasons.some((s) => s.season === initialSeason)) {
+          setSeason(res.seasons[0].season);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingDetails(false);
+      });
 
     return () => controller.abort();
-  }, []);
+  }, [item.key, initialSeason, initialEpisode, initialProvider, initialIdPref]);
 
-  const heroItems = useMemo(() => {
-    const all = mergeCatalog(SEED_MEDIA, [...movies, ...series]);
-    const picked = HERO_FEATURED_KEYS.map((key) => all.find((i) => i.key === key)).filter(
-      (i): i is MediaItem => Boolean(i)
-    );
-    return picked.length > 0 ? picked : movies.slice(0, 5);
-  }, [movies, series]);
+  // Bind Telegram native BackButton and allow phone rotation inside the player
+  useEffect(() => {
+    unlockTelegramOrientation();
+    return bindTelegramBackButton(true, onBack);
+  }, [onBack]);
 
-  const savedKeySet = useMemo(
-    () => new Set(watchlist.map((w) => w.key)),
-    [watchlist]
-  );
+  const inTelegram = useMemo(() => isTelegramEnvironment(), []);
 
-  const isSaved = useCallback((key: string) => savedKeySet.has(key), [savedKeySet]);
-
-  const toggleSave = useCallback((item: MediaItem) => {
-    setWatchlist((prev) => {
-      const exists = prev.some((x) => x.key === item.key);
-      const next = exists ? prev.filter((x) => x.key !== item.key) : [item, ...prev];
-      saveWatchlist(next);
-      return next;
-    });
-  }, []);
-
-  const removeWatchlist = useCallback((key: string) => {
-    setWatchlist((prev) => {
-      const next = prev.filter((x) => x.key !== key);
-      saveWatchlist(next);
-      return next;
-    });
-  }, []);
-
-  const openPlayer = useCallback(
-    (
-      item: MediaItem,
-      season = 1,
-      episode = 1,
-      provider?: StreamProviderId,
-      idPref?: IdPreference
-    ) => {
-      hapticImpact('light');
-      setActivePlayback({ item, season, episode, provider, idPref });
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    },
-    []
-  );
-
-  const resumeEntry = useCallback(
-    (entry: WatchHistoryEntry) => {
-      openPlayer(entry.item, entry.season, entry.episode, entry.provider, entry.idPref);
-    },
-    [openPlayer]
-  );
-
-  const handlePlaybackChange = useCallback(
-    (
-      item: MediaItem,
-      season: number,
-      episode: number,
-      provider: StreamProviderId,
-      idPref: IdPreference
-    ) => {
-      setHistory((prev) => recordWatchEntry(prev, item, season, episode, provider, idPref));
-      setWatchedMap((prev) => markEpisodeWatched(prev, item.key, season, episode));
-    },
-    []
-  );
-
-  const handleClearHistory = useCallback(() => {
-    setHistory([]);
-    saveHistory([]);
-  }, []);
-
-  const navigateTo = useCallback((next: AppRoute) => {
-    hapticSelect();
-    setActivePlayback(null);
-    setRoute(next);
-    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-  }, []);
-
-  const sortItems = useCallback(
-    (items: MediaItem[]) => {
-      const copy = [...items];
-      if (sortMode === 'rating') {
-        return copy.sort((a, b) => Number(b.rating ?? 0) - Number(a.rating ?? 0));
-      }
-      if (sortMode === 'newest') {
-        return copy.sort((a, b) => Number(b.year || 0) - Number(a.year || 0));
-      }
-      return copy;
-    },
-    [sortMode]
-  );
-
-  const categoryTitle: Record<'movies' | 'tv', string> = {
-    movies: 'Movies',
-    tv: 'TV Series',
+  const handleOpenInBrowser = () => {
+    const mediaId = resolvePreferredId(details, idPref, overrideId);
+    if (!mediaId) return;
+    hapticImpact('light');
+    const url = new URL(window.location.origin + window.location.pathname);
+    url.searchParams.set('t', details.type);
+    url.searchParams.set('id', mediaId);
+    if (details.type === 'tv') {
+      url.searchParams.set('s', String(Math.max(1, Math.floor(season) || 1)));
+      url.searchParams.set('e', String(Math.max(1, Math.floor(episode) || 1)));
+    }
+    url.searchParams.set('p', provider);
+    openExternalUrl(url.toString());
   };
 
-  const activeCategoryItems = useMemo(() => {
-    if (route === 'movies') {
-      if (sortMode === 'rating') return topRatedMovies;
-      if (sortMode === 'newest') return sortItems(mergeCatalog(latestMovies, movies));
-      return movies;
-    }
-    if (route === 'tv') {
-      if (sortMode === 'rating') return topRatedSeries;
-      if (sortMode === 'newest') return sortItems(series);
-      return series;
-    }
-    return [];
-  }, [route, sortMode, movies, topRatedMovies, latestMovies, series, topRatedSeries, sortItems]);
+  const availableProviders = useMemo(() => getAvailableProviders(details), [details]);
 
-  const desktopLinks: Array<{ id: AppRoute; label: string }> = [
-    { id: 'discover', label: 'Discover' },
-    { id: 'movies', label: 'Movies' },
-    { id: 'tv', label: 'Series' },
-    { id: 'saved', label: 'Saved' },
-  ];
+  // Keep selected provider valid if available list changes
+  useEffect(() => {
+    if (
+      availableProviders.length > 0 &&
+      !availableProviders.some((p) => p.id === provider)
+    ) {
+      setProvider(availableProviders[0].id);
+    }
+  }, [availableProviders, provider]);
 
-  const mobileTabs: Array<{
-    id: AppRoute;
-    label: string;
-    icon: typeof Home;
-  }> = [
-    { id: 'discover', label: 'Home', icon: Home },
-    { id: 'search', label: 'Search', icon: Search },
-    { id: 'saved', label: 'Saved', icon: Bookmark },
-    { id: 'direct', label: 'Direct', icon: Link2 },
-  ];
+  const streamUrl = useMemo(
+    () =>
+      buildStreamUrl({
+        provider,
+        item: details,
+        season,
+        episode,
+        idPref,
+        overrideId,
+      }),
+    [provider, details, season, episode, idPref, overrideId]
+  );
+
+  // Persist watch history & mark episode watched whenever stream changes
+  useEffect(() => {
+    if (!streamUrl) return;
+    onPlaybackChange(details, season, episode, provider, idPref);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [details.key, season, episode, provider, idPref, Boolean(streamUrl)]);
+
+  useEffect(() => {
+    setIframeLoaded(false);
+  }, [streamUrl, reloadNonce]);
+
+  const activeSeasonInfo = useMemo(
+    () => seasons.find((s) => s.season === season) ?? seasons[0] ?? null,
+    [seasons, season]
+  );
+
+  const hasEpisodes = details.type === 'tv';
 
   return (
-    <div className="min-h-screen min-h-dvh bg-[#09090b] text-[#f4f4f5] flex flex-col">
-      {/* Desktop Top Navigation */}
-      <header className="sticky top-0 z-30 hidden border-b border-white/[0.07] bg-[#09090b]/90 backdrop-blur-md lg:block">
-        <div className="mx-auto grid h-16 max-w-7xl grid-cols-[1fr_auto_1fr] items-center gap-6 px-6 lg:px-10">
-          <nav aria-label="Main navigation" className="flex items-center gap-5 xl:gap-7">
-            {desktopLinks.map((link) => {
-              const active = !activePlayback && route === link.id;
-              return (
-                <button
-                  key={link.id}
-                  type="button"
-                  onClick={() => navigateTo(link.id)}
-                  className={`relative py-1 text-[14px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    active ? 'text-white' : 'text-[#a1a1aa] hover:text-white'
-                  }`}
-                >
-                  {link.label}
-                  {active && (
-                    <span className="absolute -bottom-[21px] left-0 right-0 h-[2px] bg-[#e11d48]" />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          <button
-            type="button"
-            onClick={() => navigateTo('discover')}
-            className="cinevault-wordmark justify-self-center font-display text-[24px] font-bold tracking-[0.16em] transition-opacity hover:opacity-85 whitespace-nowrap shrink-0"
-          >
-            CINEVAULT
-          </button>
-
-          <div className="flex items-center justify-self-end gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => navigateTo('direct')}
-              className="min-h-[40px] rounded-xl bg-[#e11d48] px-4 text-[13px] font-semibold text-white transition-colors hover:bg-[#f43f5e] whitespace-nowrap shrink-0"
-            >
-              Quick Stream
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {/* Mobile & Tablet Compact Top Bar (48px) */}
-      <header className="sticky top-0 z-30 flex h-12 items-center justify-center border-b border-white/[0.07] bg-[#09090b]/92 px-4 backdrop-blur-md pt-safe lg:hidden">
+    <div className="mx-auto w-full max-w-6xl pb-24 md:pb-12">
+      {/* Compact back bar */}
+      <div className="mb-4 flex items-center justify-between gap-3">
         <button
           type="button"
-          onClick={() => navigateTo('discover')}
-          className="cinevault-wordmark font-display text-[20px] font-bold tracking-[0.14em] transition-opacity hover:opacity-85 whitespace-nowrap shrink-0"
+          onClick={() => {
+            hapticImpact('light');
+            onBack();
+          }}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl px-2 text-[14px] font-medium text-[#d4d4d8] transition-colors hover:text-white whitespace-nowrap shrink-0"
         >
-          CINEVAULT
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          Back
         </button>
-      </header>
 
-      {/* Global Search Box + Scrolling Disclaimer Announcement */}
-      {!activePlayback && (
-        <div className="border-b border-white/[0.06] bg-[#09090b]">
-          <form
-            role="search"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (route !== 'search') setRoute('search');
-            }}
-            className="mx-auto max-w-7xl px-4 py-2.5 sm:px-6 lg:px-10"
-          >
-            <div className="relative">
-              <Search
-                className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#71717a]"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setSearchQuery(next);
-                  if (next.trim() && route !== 'search') {
-                    setRoute('search');
-                  }
-                }}
-                placeholder="Search movies, TV series, or IMDb ID…"
-                aria-label="Search movies and TV series"
-                className="min-h-[42px] w-full rounded-xl border border-white/[0.1] bg-[#121215] pl-10 pr-10 text-[14px] text-white placeholder:text-[#71717a] transition-colors focus:border-[#e11d48] focus:outline-none"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Clear search"
-                  className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-[#a1a1aa] hover:bg-white/[0.08] hover:text-white"
-                >
-                  <X className="h-4 w-4" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          </form>
+        <button
+          type="button"
+          onClick={() => {
+            hapticImpact('medium');
+            onToggleSave(details);
+          }}
+          className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-4 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+            isSaved
+              ? 'border-white/25 bg-white/15 text-white'
+              : 'border-white/10 bg-[#121215] text-[#d4d4d8] hover:border-white/20 hover:text-white'
+          }`}
+        >
+          {isSaved ? (
+            <Check className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Bookmark className="h-4 w-4" aria-hidden="true" />
+          )}
+          {isSaved ? 'Saved' : 'Save'}
+        </button>
+      </div>
 
-          <div
-            className="marquee-wrapper overflow-hidden border-t border-white/[0.05] bg-[#121215] py-1.5"
-            aria-label="Announcement disclaimer"
-          >
-            <div className="marquee-track text-[12px] text-[#e4e4e7]">
-              <span className="shrink-0 whitespace-nowrap pr-14">{DISCLAIMER_TEXT}</span>
-              <span aria-hidden="true" className="shrink-0 whitespace-nowrap pr-14">
-                {DISCLAIMER_TEXT}
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Embedded Player Frame */}
+      <div className="relative aspect-video w-full max-h-[calc(100dvh-24px)] overflow-hidden rounded-2xl border border-white/[0.08] bg-black">
 
-      {/* Main Content */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 pt-5 sm:px-6 lg:px-10 md:pt-7">
-        {activePlayback ? (
-          <PlayerView
-            item={activePlayback.item}
-            initialSeason={activePlayback.season}
-            initialEpisode={activePlayback.episode}
-            initialProvider={activePlayback.provider}
-            initialIdPref={activePlayback.idPref}
-            isSaved={isSaved(activePlayback.item.key)}
-            watchedCodes={watchedMap[activePlayback.item.key] ?? []}
-            onBack={() => setActivePlayback(null)}
-            onToggleSave={toggleSave}
-            onPlaybackChange={handlePlaybackChange}
-          />
-        ) : route === 'discover' ? (
-          <div className="space-y-9 pb-24 md:pb-14">
-            <HeroBanner
-              items={heroItems}
-              onWatch={(item) => openPlayer(item)}
-              onToggleSave={toggleSave}
-              isSaved={isSaved}
-            />
-
-            {/* Quick category filter row */}
-            <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
-              {(
-                [
-                  { id: 'discover', label: 'All' },
-                  { id: 'movies', label: 'Movies' },
-                  { id: 'tv', label: 'Series' },
-                ] as const
-              ).map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => navigateTo(cat.id)}
-                  className={`min-h-[38px] rounded-lg px-3.5 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    route === cat.id
-                      ? 'bg-white text-[#09090b]'
-                      : 'bg-[#121215] text-[#a1a1aa] border border-white/[0.06] hover:text-white'
-                  }`}
-                >
-                  {cat.label}
-                </button>
-              ))}
-            </div>
-
-            {/* Continue Watching Strip */}
-            {history.length > 0 && (
-              <section aria-label="Continue watching">
-                <div className="mb-3.5 flex items-baseline justify-between gap-4">
-                  <h2 className="font-display text-xl font-semibold text-white">
-                    Continue Watching
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => navigateTo('saved')}
-                    className="text-[13px] font-medium text-[#a1a1aa] transition-colors hover:text-white whitespace-nowrap shrink-0"
-                  >
-                    View all
-                  </button>
-                </div>
-                <div className="flex gap-4 overflow-x-auto pb-2 scrollbar-none">
-                  {history.slice(0, 10).map((entry) => (
-                    <MediaCard
-                      key={entry.item.key}
-                      item={entry.item}
-                      compact
-                      onSelect={() => resumeEntry(entry)}
-                      subtitleOverride={
-                        entry.item.type === 'movie'
-                          ? getProviderLabel(entry.provider)
-                          : `S${entry.season} E${entry.episode} · ${getProviderLabel(entry.provider)}`
-                      }
-                    />
-                  ))}
-                </div>
-              </section>
+        {streamUrl ? (
+          <>
+            {!iframeLoaded && (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#09090b] text-[#a1a1aa]">
+                <div className="h-7 w-7 animate-spin rounded-full border-2 border-white/15 border-t-[#e11d48]" />
+                <p className="text-[13px]">Loading player…</p>
+              </div>
             )}
-
-            {/* Latest Movies */}
-            <section id="section-latest" aria-label="Latest movies" className="scroll-mt-20">
-              <div className="mb-3.5 flex items-baseline justify-between gap-4">
-                <h2 className="font-display text-xl font-semibold text-white">
-                  Latest Movies
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSortMode('newest');
-                    navigateTo('movies');
-                  }}
-                  className="text-[13px] font-medium text-[#a1a1aa] transition-colors hover:text-white whitespace-nowrap shrink-0"
-                >
-                  See all
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {latestMovies
-                  .slice((latestPage - 1) * PAGE_SIZE, latestPage * PAGE_SIZE)
-                  .map((item) => (
-                    <MediaCard key={item.key} item={item} onSelect={(m) => openPlayer(m)} />
-                  ))}
-              </div>
-              <Pagination
-                currentPage={latestPage}
-                totalItems={latestMovies.length}
-                pageSize={PAGE_SIZE}
-                onPageChange={(next) => {
-                  setLatestPage(next);
-                  scrollToSection('section-latest');
-                }}
-                label="Latest movies pagination"
-              />
-            </section>
-
-            {/* Trending Movies */}
-            <section id="section-trending" aria-label="Trending movies" className="scroll-mt-20">
-              <div className="mb-3.5 flex items-baseline justify-between gap-4">
-                <h2 className="font-display text-xl font-semibold text-white">
-                  Trending Movies
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSortMode('trending');
-                    navigateTo('movies');
-                  }}
-                  className="text-[13px] font-medium text-[#a1a1aa] transition-colors hover:text-white whitespace-nowrap shrink-0"
-                >
-                  See all
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {movies
-                  .slice((trendingPage - 1) * PAGE_SIZE, trendingPage * PAGE_SIZE)
-                  .map((item) => (
-                    <MediaCard key={item.key} item={item} onSelect={(m) => openPlayer(m)} />
-                  ))}
-              </div>
-              <Pagination
-                currentPage={trendingPage}
-                totalItems={movies.length}
-                pageSize={PAGE_SIZE}
-                onPageChange={(next) => {
-                  setTrendingPage(next);
-                  scrollToSection('section-trending');
-                }}
-                label="Trending movies pagination"
-              />
-            </section>
-
-            {/* Top Rated Movies */}
-            <section id="section-top-rated" aria-label="Top rated movies" className="scroll-mt-20">
-              <div className="mb-3.5 flex items-baseline justify-between gap-4">
-                <h2 className="font-display text-xl font-semibold text-white">
-                  Top Rated Movies
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSortMode('rating');
-                    navigateTo('movies');
-                  }}
-                  className="text-[13px] font-medium text-[#a1a1aa] transition-colors hover:text-white whitespace-nowrap shrink-0"
-                >
-                  See all
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {topRatedMovies
-                  .slice((topRatedPage - 1) * PAGE_SIZE, topRatedPage * PAGE_SIZE)
-                  .map((item) => (
-                    <MediaCard key={item.key} item={item} onSelect={(m) => openPlayer(m)} />
-                  ))}
-              </div>
-              <Pagination
-                currentPage={topRatedPage}
-                totalItems={topRatedMovies.length}
-                pageSize={PAGE_SIZE}
-                onPageChange={(next) => {
-                  setTopRatedPage(next);
-                  scrollToSection('section-top-rated');
-                }}
-                label="Top rated movies pagination"
-              />
-            </section>
-
-            {/* Top TV Series */}
-            <section id="section-top-series" aria-label="Top TV series" className="scroll-mt-20">
-              <div className="mb-3.5 flex items-baseline justify-between gap-4">
-                <h2 className="font-display text-xl font-semibold text-white">
-                  Top TV Series
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSortMode('rating');
-                    navigateTo('tv');
-                  }}
-                  className="text-[13px] font-medium text-[#a1a1aa] transition-colors hover:text-white whitespace-nowrap shrink-0"
-                >
-                  See all
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {topRatedSeries
-                  .slice((topSeriesPage - 1) * PAGE_SIZE, topSeriesPage * PAGE_SIZE)
-                  .map((item) => (
-                    <MediaCard key={item.key} item={item} onSelect={(m) => openPlayer(m)} />
-                  ))}
-              </div>
-              <Pagination
-                currentPage={topSeriesPage}
-                totalItems={topRatedSeries.length}
-                pageSize={PAGE_SIZE}
-                onPageChange={(next) => {
-                  setTopSeriesPage(next);
-                  scrollToSection('section-top-series');
-                }}
-                label="Top TV series pagination"
-              />
-            </section>
+            <iframe
+              key={`${streamUrl}:${reloadNonce}`}
+              src={streamUrl}
+              title={`${details.title} video player`}
+              allow="autoplay; encrypted-media; fullscreen *; picture-in-picture; accelerometer; gyroscope; screen-wake-lock"
+              allowFullScreen
+              referrerPolicy="origin"
+              onLoad={() => setIframeLoaded(true)}
+              className="relative z-10 h-full w-full border-0"
+            />
+          </>
+        ) : (
+          <div className="flex h-full w-full flex-col items-center justify-center px-6 text-center">
+            <p className="font-display text-lg font-semibold text-white">
+              Missing stream ID
+            </p>
+            <p className="mt-1 max-w-md text-[13px] text-[#a1a1aa]">
+              Add an IMDb or TMDB ID below to load this title on a streaming server.
+            </p>
           </div>
-        ) : route === 'movies' || route === 'tv' ? (
-          <div className="pb-24 md:pb-14">
-            <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <h1 className="font-display text-2xl font-bold text-white sm:text-3xl">
-                  {categoryTitle[route]}
-                </h1>
-              </div>
+        )}
+      </div>
 
-              <div
-                role="tablist"
-                aria-label="Sort titles"
-                className="inline-flex items-center gap-1 rounded-xl border border-white/[0.06] bg-[#121215] p-1"
-              >
-                {(
-                  [
-                    { id: 'trending', label: 'Trending' },
-                    { id: 'rating', label: 'Top Rated' },
-                    { id: 'newest', label: 'Newest' },
-                  ] as const
-                ).map((s) => (
+      {/* Controls Bar */}
+      <div className="mt-4 flex flex-col gap-3 rounded-2xl border border-white/[0.08] bg-[#121215] p-4 sm:p-5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          {/* Server Switcher */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="mr-1 text-[12px] font-medium text-[#a1a1aa]">Server</span>
+            <div
+              role="group"
+              aria-label="Streaming server"
+              className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[#09090b] p-1"
+            >
+              {availableProviders.map((p) => {
+                const active = provider === p.id;
+                return (
                   <button
-                    key={s.id}
+                    key={p.id}
                     type="button"
-                    role="tab"
-                    aria-selected={sortMode === s.id}
                     onClick={() => {
                       hapticSelect();
-                      setSortMode(s.id);
+                      setProvider(p.id);
                     }}
-                    className={`min-h-[36px] rounded-lg px-3 text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      sortMode === s.id
-                        ? 'bg-white text-[#09090b]'
-                        : 'text-[#a1a1aa] hover:text-white'
+                    className={`min-h-[38px] rounded-lg px-3.5 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#e11d48] text-white'
+                        : 'text-[#a1a1aa] hover:bg-white/[0.06] hover:text-white'
                     }`}
                   >
-                    {s.label}
+                    {p.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Utility Actions */}
+          <div className="flex flex-wrap items-center gap-2">
+            {inTelegram && streamUrl && (
+              <button
+                type="button"
+                onClick={handleOpenInBrowser}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] whitespace-nowrap shrink-0"
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                Open in Browser
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                hapticImpact('light');
+                setReloadNonce((n) => n + 1);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#09090b] px-3.5 text-[13px] font-medium text-[#d4d4d8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Reload
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowIdInput((v) => !v)}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#09090b] px-3.5 text-[13px] font-medium text-[#d4d4d8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              Custom ID
+            </button>
+          </div>
+        </div>
+
+        {inTelegram && streamUrl && (
+          <p className="text-[12px] text-[#a1a1aa]">
+            Telegram blocks horizontal fullscreen inside embedded players. Rotate your phone or tap <span className="text-white">Open in Browser</span> for full landscape mode.
+          </p>
+        )}
+
+        {/* Optional Custom ID override */}
+        {showIdInput && (
+          <div className="flex flex-col gap-2 border-t border-white/[0.06] pt-3 sm:flex-row sm:items-center">
+            <label htmlFor="override-stream-id" className="text-[12px] text-[#a1a1aa] shrink-0">
+              Override ID (IMDb / TMDB)
+            </label>
+            <input
+              id="override-stream-id"
+              type="text"
+              value={overrideId}
+              onChange={(e) => setOverrideId(e.target.value)}
+              placeholder={details.imdbId || details.tmdbId || 'e.g. tt1375666 or 27205'}
+              className="min-h-[40px] flex-1 rounded-xl border border-white/10 bg-[#09090b] px-3 font-mono text-[13px] text-white placeholder:text-[#71717a]"
+            />
+            {overrideId && (
+              <button
+                type="button"
+                onClick={() => setOverrideId('')}
+                className="min-h-[40px] rounded-xl px-3 text-[12px] font-medium text-[#a1a1aa] hover:text-white whitespace-nowrap shrink-0"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        )}
+
+      </div>
+
+      {/* Season & Episode Picker for TV Series */}
+      {hasEpisodes && (
+        <section className="mt-6" aria-label="Episodes">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-lg font-semibold text-white">
+              {`Season ${season} Episodes`}
+            </h2>
+
+            {seasons.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
+                {seasons.map((s) => (
+                  <button
+                    key={s.season}
+                    type="button"
+                    onClick={() => {
+                      hapticSelect();
+                      setSeason(s.season);
+                      setEpisode(s.episodes[0]?.episode ?? 1);
+                    }}
+                    className={`min-h-[38px] rounded-lg px-3 text-[13px] font-mono font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      season === s.season
+                        ? 'bg-white text-[#09090b]'
+                        : 'bg-[#121215] text-[#a1a1aa] border border-white/[0.06] hover:text-white'
+                    }`}
+                  >
+                    S{String(s.season).padStart(2, '0')}
                   </button>
                 ))}
               </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-              {activeCategoryItems
-                .slice((categoryPage - 1) * PAGE_SIZE, categoryPage * PAGE_SIZE)
-                .map((item) => (
-                  <MediaCard key={item.key} item={item} onSelect={(m) => openPlayer(m)} />
-                ))}
-            </div>
-            <Pagination
-              currentPage={categoryPage}
-              totalItems={activeCategoryItems.length}
-              pageSize={PAGE_SIZE}
-              onPageChange={(next) => {
-                setCategoryPage(next);
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              label={`${categoryTitle[route]} pagination`}
-            />
+            )}
           </div>
-        ) : route === 'search' ? (
-          <SearchView
-            query={searchQuery}
-            onQueryChange={setSearchQuery}
-            hideInput
-            onSelect={(item) => openPlayer(item)}
-            onOpenDirect={() => navigateTo('direct')}
-          />
-        ) : route === 'direct' ? (
-          <DirectStreamView
-            onLaunch={(item, season, episode, provider) =>
-              openPlayer(item, season, episode, provider)
-            }
-          />
-        ) : (
-          <SavedView
-            watchlist={watchlist}
-            history={history}
-            onSelectItem={(item) => openPlayer(item)}
-            onResumeEntry={resumeEntry}
-            onRemoveWatchlist={removeWatchlist}
-            onClearHistory={handleClearHistory}
-            onExplore={() => navigateTo('discover')}
-          />
-        )}
-      </main>
 
-      {/* Quiet Desktop Footer */}
-      <footer className="mt-auto hidden border-t border-white/[0.06] py-6 lg:block">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-6 px-6 text-[12px] text-[#71717a] lg:px-10">
-          <span>CINEVAULT</span>
-          <div className="flex items-center gap-5">
-            <button
-              type="button"
-              onClick={() => navigateTo('search')}
-              className="hover:text-[#d4d4d8]"
-            >
-              Search
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateTo('direct')}
-              className="hover:text-[#d4d4d8]"
-            >
-              Direct Stream
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateTo('saved')}
-              className="hover:text-[#d4d4d8]"
-            >
-              Saved
-            </button>
-            <span className="inline-flex items-center gap-1.5 text-[#52525b]">
-              <Compass className="h-3 w-3" aria-hidden="true" />
-              Server 1 · Server 2 · Server 3
+          {loadingDetails && seasons.length === 0 ? (
+            <div className="grid grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="h-12 animate-pulse rounded-xl bg-[#121215]"
+                />
+              ))}
+            </div>
+          ) : activeSeasonInfo ? (
+            <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#121215]">
+              {activeSeasonInfo.episodes.map((ep) => {
+                const isActive = ep.episode === episode;
+                const watched = watchedCodes.includes(`S${season}E${ep.episode}`);
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    onClick={() => {
+                      hapticSelect();
+                      setEpisode(ep.episode);
+                    }}
+                    className={`flex w-full items-start gap-3 px-4 py-3.5 text-left transition-colors ${
+                      isActive ? 'bg-[#e11d48]/12' : 'hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    <span
+                      className={`mt-0.5 w-10 shrink-0 font-mono text-[12px] font-medium tabular-nums ${
+                        isActive ? 'text-[#f43f5e]' : 'text-[#71717a]'
+                      }`}
+                    >
+                      E{String(ep.episode).padStart(2, '0')}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={`truncate text-[14px] font-medium ${
+                          isActive ? 'text-white' : 'text-[#e4e4e7]'
+                        }`}
+                      >
+                        {ep.title}
+                      </p>
+                      {ep.overview && (
+                        <p className="mt-0.5 line-clamp-1 text-[12px] text-[#a1a1aa]">
+                          {ep.overview}
+                        </p>
+                      )}
+                    </div>
+                    <span className="mt-0.5 shrink-0 text-[11px] font-medium text-[#71717a]">
+                      {isActive ? (
+                        <span className="text-[#f43f5e]">Playing</span>
+                      ) : watched ? (
+                        'Watched'
+                      ) : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </section>
+      )}
+
+      {/* About & Metadata */}
+      <section className="mt-8 grid grid-cols-1 gap-6 border-t border-white/[0.08] pt-6 sm:grid-cols-[140px_1fr] md:grid-cols-[164px_1fr]">
+        <div className="hidden sm:block">
+          <PosterImage
+            title={details.title}
+            year={details.year}
+            type={details.type}
+            imdbId={details.imdbId}
+            poster={details.poster}
+            posterFallbacks={details.posterFallbacks}
+          />
+        </div>
+
+        <div className="min-w-0">
+          <h1 className="font-display text-2xl font-bold leading-tight text-white sm:text-3xl">
+            {details.title}
+          </h1>
+
+          <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-[#a1a1aa]">
+            <span className="capitalize">
+              {details.type === 'tv' ? 'TV Series' : details.type}
             </span>
-          </div>
-        </div>
-      </footer>
+            {details.year && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{details.year}</span>
+              </>
+            )}
+            {details.runtime && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{details.runtime}</span>
+              </>
+            )}
+            {details.rating && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-[#f4f4f5]">
+                  IMDb {details.rating}
+                </span>
+              </>
+            )}
+            {details.genres.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{details.genres.join(', ')}</span>
+              </>
+            )}
+          </p>
 
-      {/* Mobile Bottom Tab Bar (56px + safe area) */}
-      <nav
-        aria-label="Mobile navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/[0.08] bg-[#09090b]/95 backdrop-blur-md pb-safe lg:hidden"
-      >
-        <div className="grid h-14 grid-cols-4 items-center">
-          {mobileTabs.map((tab) => {
-            const Icon = tab.icon;
-            const active =
-              !activePlayback &&
-              (tab.id === 'discover'
-                ? route === 'discover' ||
-                  route === 'movies' ||
-                  route === 'tv'
-                : route === tab.id);
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => navigateTo(tab.id)}
-                className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 transition-colors ${
-                  active ? 'text-[#f43f5e]' : 'text-[#a1a1aa] hover:text-white'
-                }`}
-              >
-                <Icon className="h-5 w-5" aria-hidden="true" />
-                <span className="text-[11px] font-medium leading-none">{tab.label}</span>
-              </button>
-            );
-          })}
+          <p className="mt-4 max-w-2xl text-[14px] leading-relaxed text-[#d4d4d8]">
+            {details.overview}
+          </p>
+
+          {(details.director || (details.cast && details.cast.length > 0)) && (
+            <div className="mt-4 space-y-1.5 text-[13px]">
+              {details.director && (
+                <p className="text-[#a1a1aa]">
+                  <span className="text-[#71717a]">Director: </span>
+                  {details.director}
+                </p>
+              )}
+              {details.cast && details.cast.length > 0 && (
+                <p className="text-[#a1a1aa]">
+                  <span className="text-[#71717a]">Cast: </span>
+                  {details.cast.join(', ')}
+                </p>
+              )}
+            </div>
+          )}
+
         </div>
-      </nav>
+      </section>
     </div>
   );
 }
