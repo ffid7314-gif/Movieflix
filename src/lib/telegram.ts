@@ -25,7 +25,9 @@ interface TelegramWebApp {
   };
   platform?: string;
   version?: string;
+  isVersionAtLeast?: (version: string) => boolean;
   isFullscreen?: boolean;
+  isOrientationLocked?: boolean;
   requestFullscreen?: () => void;
   exitFullscreen?: () => void;
   lockOrientation?: () => void;
@@ -51,6 +53,19 @@ export function isTelegramEnvironment(): boolean {
   return Boolean(tg && tg.platform && tg.platform !== 'unknown');
 }
 
+export function unlockTelegramOrientation(): void {
+  const tg = getTelegramWebApp();
+  if (!tg) return;
+  try {
+    const supported = tg.isVersionAtLeast ? tg.isVersionAtLeast('8.0') : true;
+    if (supported) {
+      tg.unlockOrientation?.();
+    }
+  } catch {
+    // Ignore on older Telegram clients
+  }
+}
+
 export function initTelegramApp(): void {
   const tg = getTelegramWebApp();
   if (!tg) return;
@@ -59,6 +74,7 @@ export function initTelegramApp(): void {
     tg.expand();
     tg.setHeaderColor?.('#09090b');
     tg.setBackgroundColor?.('#09090b');
+    unlockTelegramOrientation();
   } catch {
     // Ignore unsupported Mini App methods on older clients
   }
@@ -84,7 +100,7 @@ export function openExternalUrl(url: string): void {
   const tg = getTelegramWebApp();
   try {
     if (tg?.openLink && isTelegramEnvironment()) {
-      tg.openLink(url);
+      tg.openLink(url, { try_instant_view: false });
       return;
     }
   } catch {
