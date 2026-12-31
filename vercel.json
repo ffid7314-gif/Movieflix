@@ -19,7 +19,7 @@
         },
         {
           "key": "Permissions-Policy",
-          "value": "autoplay=(self \"https://embed.beamcube.top\" \"https://bingeapi.st\" \"https://play4u.org\"), fullscreen=(self \"https://embed.beamcube.top\" \"https://bingeapi.st\" \"https://play4u.org\")"
+          "value": "autoplay=*, fullscreen=*"
         }
       ]
     }
