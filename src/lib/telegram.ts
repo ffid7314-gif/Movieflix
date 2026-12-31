@@ -25,6 +25,11 @@ interface TelegramWebApp {
   };
   platform?: string;
   version?: string;
+  isFullscreen?: boolean;
+  requestFullscreen?: () => void;
+  exitFullscreen?: () => void;
+  lockOrientation?: () => void;
+  unlockOrientation?: () => void;
 }
 
 declare global {
@@ -123,4 +128,27 @@ export function bindTelegramBackButton(
 export function getTelegramFirstName(): string | null {
   const user = getTelegramWebApp()?.initDataUnsafe?.user;
   return user?.first_name ?? null;
+}
+
+export function requestTelegramFullscreen(): void {
+  const tg = getTelegramWebApp();
+  if (!tg) return;
+  try {
+    tg.expand();
+    tg.requestFullscreen?.();
+  } catch {
+    // Ignore on older Telegram clients that do not support Bot API 8.0 fullscreen
+  }
+}
+
+export function exitTelegramFullscreen(): void {
+  const tg = getTelegramWebApp();
+  if (!tg) return;
+  try {
+    if (tg.isFullscreen) {
+      tg.exitFullscreen?.();
+    }
+  } catch {
+    // Ignore on older clients
+  }
 }
