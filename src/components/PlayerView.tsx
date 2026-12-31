@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
   Check,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -20,8 +22,10 @@ import {
 } from '../lib/providers';
 import {
   bindTelegramBackButton,
+  exitTelegramFullscreen,
   hapticImpact,
   hapticSelect,
+  requestTelegramFullscreen,
 } from '../lib/telegram';
 import { PosterImage } from './PosterImage';
 
@@ -73,6 +77,127 @@ export function PlayerView({
 
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const playerContainerRef = useRef<HTMLDivElement | null>(null);
+  const nativeFullscreenActiveRef = useRef(false);
+
+  const enterFullscreen = useCallback(() => {
+    hapticImpact('light');
+    setIsFullscreen(true);
+    requestTelegramFullscreen();
+
+    const el = playerContainerRef.current as
+      | (HTMLDivElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        })
+      | null;
+    if (el) {
+      try {
+        if (el.requestFullscreen) {
+          Promise.resolve(el.requestFullscreen()).catch(() => {});
+        } else if (el.webkitRequestFullscreen) {
+          Promise.resolve(el.webkitRequestFullscreen()).catch(() => {});
+        }
+      } catch {
+        // CSS full-viewport fallback stays active
+      }
+    }
+
+    try {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (mode: string) => Promise<void>;
+      };
+      orientation?.lock?.('landscape')?.catch?.(() => {});
+    } catch {
+      // Orientation lock not supported on all devices
+    }
+  }, []);
+
+  const exitFullscreen = useCallback(() => {
+    hapticImpact('light');
+    setIsFullscreen(false);
+    nativeFullscreenActiveRef.current = false;
+    exitTelegramFullscreen();
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        Promise.resolve(document.exitFullscreen()).catch(() => {});
+      } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+        Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+      }
+    } catch {
+      // Ignore exit errors
+    }
+
+    try {
+      screen.orientation?.unlock?.();
+    } catch {
+      // Ignore unlock errors
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    if (isFullscreen) {
+      exitFullscreen();
+    } else {
+      enterFullscreen();
+    }
+  }, [isFullscreen, enterFullscreen, exitFullscreen]);
+
+  // Keep state in sync with Escape key or native fullscreen exit & lock body scroll
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') exitFullscreen();
+    };
+    const onNativeChange = () => {
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+      };
+      const active = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
+      if (active) {
+        nativeFullscreenActiveRef.current = true;
+      } else if (nativeFullscreenActiveRef.current) {
+        nativeFullscreenActiveRef.current = false;
+        setIsFullscreen(false);
+        exitTelegramFullscreen();
+        try {
+          screen.orientation?.unlock?.();
+        } catch {
+          // Ignore unlock errors
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('fullscreenchange', onNativeChange);
+    document.addEventListener('webkitfullscreenchange', onNativeChange);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('fullscreenchange', onNativeChange);
+      document.removeEventListener('webkitfullscreenchange', onNativeChange);
+    };
+  }, [isFullscreen, exitFullscreen]);
+
+  // Clean up Telegram fullscreen / orientation if leaving player while fullscreen
+  useEffect(() => {
+    return () => {
+      exitTelegramFullscreen();
+      try {
+        screen.orientation?.unlock?.();
+      } catch {
+        // Ignore
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setDetails(item);
@@ -101,10 +226,16 @@ export function PlayerView({
     return () => controller.abort();
   }, [item.key, initialSeason, initialEpisode, initialProvider, initialIdPref]);
 
-  // Bind Telegram native BackButton when viewing player
+  // Bind Telegram native BackButton (exits fullscreen first if active)
   useEffect(() => {
-    return bindTelegramBackButton(true, onBack);
-  }, [onBack]);
+    return bindTelegramBackButton(true, () => {
+      if (isFullscreen) {
+        exitFullscreen();
+      } else {
+        onBack();
+      }
+    });
+  }, [onBack, isFullscreen, exitFullscreen]);
 
   const availableProviders = useMemo(() => getAvailableProviders(details), [details]);
 
@@ -187,7 +318,26 @@ export function PlayerView({
       </div>
 
       {/* Embedded Player Frame */}
-      <div className="relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-black">
+      <div
+        ref={playerContainerRef}
+        className={
+          isFullscreen
+            ? 'fixed inset-0 z-50 h-screen h-dvh w-screen bg-black'
+            : 'relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-black'
+        }
+      >
+        {isFullscreen && (
+          <button
+            type="button"
+            onClick={exitFullscreen}
+            aria-label="Exit fullscreen"
+            className="absolute right-3 top-[max(0.75rem,env(safe-area-inset-top))] z-30 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/20 bg-black/70 px-3 text-[13px] font-medium text-white backdrop-blur-md transition-colors hover:bg-black/90"
+          >
+            <Minimize2 className="h-4 w-4" aria-hidden="true" />
+            Exit
+          </button>
+        )}
+
         {streamUrl ? (
           <>
             {!iframeLoaded && (
@@ -200,7 +350,7 @@ export function PlayerView({
               key={`${streamUrl}:${reloadNonce}`}
               src={streamUrl}
               title={`${details.title} video player`}
-              allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+              allow="autoplay; encrypted-media; fullscreen *; picture-in-picture; accelerometer; gyroscope; screen-wake-lock"
               allowFullScreen
               referrerPolicy="origin"
               onLoad={() => setIframeLoaded(true)}
@@ -255,6 +405,19 @@ export function PlayerView({
 
           {/* Utility Actions */}
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] whitespace-nowrap shrink-0"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+            </button>
+
             <button
               type="button"
               onClick={() => {
