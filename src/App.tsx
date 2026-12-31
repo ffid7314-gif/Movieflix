@@ -125,9 +125,48 @@ export default function App() {
     }
   }, []);
 
-  // Initialize Telegram Mini App SDK once on mount
+  // Initialize Telegram Mini App SDK once on mount and support browser deep-links
   useEffect(() => {
     initTelegramApp();
+
+    const params = new URLSearchParams(window.location.search);
+    const typeParam = params.get('t');
+    const idParam = params.get('id')?.trim() ?? '';
+    if ((typeParam !== 'movie' && typeParam !== 'tv') || !/^(tt\d{5,12}|\d{1,12})$/.test(idParam)) {
+      return;
+    }
+
+    const isImdb = idParam.startsWith('tt');
+    const rawSeason = Number.parseInt(params.get('s') ?? '1', 10);
+    const rawEpisode = Number.parseInt(params.get('e') ?? '1', 10);
+    const season = Number.isFinite(rawSeason) && rawSeason >= 1 && rawSeason <= 999 ? rawSeason : 1;
+    const episode =
+      Number.isFinite(rawEpisode) && rawEpisode >= 1 && rawEpisode <= 999 ? rawEpisode : 1;
+    const providerParam = params.get('p');
+    const provider: StreamProviderId | undefined =
+      providerParam === 'beamcube' || providerParam === 'bingeapi' || providerParam === 'play4u'
+        ? providerParam
+        : undefined;
+
+    const deepLinkItem: MediaItem = {
+      key: `${typeParam}:${idParam}`,
+      type: typeParam,
+      title: idParam,
+      year: '',
+      overview: 'Loading title details…',
+      genres: [],
+      imdbId: isImdb ? idParam : undefined,
+      tmdbId: isImdb ? undefined : idParam,
+    };
+
+    setActivePlayback({
+      item: deepLinkItem,
+      season,
+      episode,
+      provider,
+      idPref: isImdb ? 'imdb' : 'tmdb',
+    });
+    window.history.replaceState({}, '', window.location.pathname);
   }, []);
 
   // Hydrate live IMDb catalogs directly preserving IMDb order
