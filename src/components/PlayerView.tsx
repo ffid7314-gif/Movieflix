@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Bookmark, Check } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, Bookmark, Check, Maximize2 } from 'lucide-react';
 import type {
   IdPreference,
   MediaItem,
@@ -64,6 +64,7 @@ export function PlayerView({
     initialIdPref ?? (item.imdbId ? 'imdb' : 'tmdb')
   );
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
     setDetails(item);
@@ -96,6 +97,32 @@ export function PlayerView({
     unlockTelegramOrientation();
     return bindTelegramBackButton(true, onBack);
   }, [onBack]);
+
+  const handleFullscreen = () => {
+    const iframe = iframeRef.current as
+      | (HTMLIFrameElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        })
+      | null;
+
+    // Call requestFullscreen() synchronously first while the tap gesture is still valid
+    if (iframe?.requestFullscreen) {
+      Promise.resolve(iframe.requestFullscreen()).catch(() => {});
+    } else if (iframe?.webkitRequestFullscreen) {
+      Promise.resolve(iframe.webkitRequestFullscreen()).catch(() => {});
+    }
+
+    // Attempt landscape lock and haptic feedback after
+    try {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (mode: string) => Promise<void>;
+      };
+      orientation?.lock?.('landscape')?.catch?.(() => {});
+    } catch {
+      // Orientation lock is not supported in all WebViews
+    }
+    hapticImpact('light');
+  };
 
   const availableProviders = useMemo(() => getAvailableProviders(details), [details]);
 
@@ -188,6 +215,7 @@ export function PlayerView({
               </div>
             )}
             <iframe
+              ref={iframeRef}
               key={streamUrl}
               src={streamUrl}
               title={`${details.title} video player`}
@@ -210,36 +238,49 @@ export function PlayerView({
         )}
       </div>
 
-      {/* Server Switcher */}
+      {/* Server Switcher & Fullscreen */}
       <div className="mt-4 rounded-2xl border border-white/[0.08] bg-[#121215] p-4 sm:p-5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="mr-1 text-[12px] font-medium text-[#a1a1aa]">Server</span>
-          <div
-            role="group"
-            aria-label="Streaming server"
-            className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[#09090b] p-1"
-          >
-            {availableProviders.map((p) => {
-              const active = provider === p.id;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => {
-                    hapticSelect();
-                    setProvider(p.id);
-                  }}
-                  className={`min-h-[38px] rounded-lg px-3.5 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-[#e11d48] text-white'
-                      : 'text-[#a1a1aa] hover:bg-white/[0.06] hover:text-white'
-                  }`}
-                >
-                  {p.name}
-                </button>
-              );
-            })}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="mr-1 text-[12px] font-medium text-[#a1a1aa]">Server</span>
+            <div
+              role="group"
+              aria-label="Streaming server"
+              className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[#09090b] p-1"
+            >
+              {availableProviders.map((p) => {
+                const active = provider === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      hapticSelect();
+                      setProvider(p.id);
+                    }}
+                    className={`min-h-[38px] rounded-lg px-3.5 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#e11d48] text-white'
+                        : 'text-[#a1a1aa] hover:bg-white/[0.06] hover:text-white'
+                    }`}
+                  >
+                    {p.name}
+                  </button>
+                );
+              })}
+            </div>
           </div>
+
+          {streamUrl && (
+            <button
+              type="button"
+              onClick={handleFullscreen}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] whitespace-nowrap shrink-0"
+            >
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+              Fullscreen
+            </button>
+          )}
         </div>
       </div>
 
