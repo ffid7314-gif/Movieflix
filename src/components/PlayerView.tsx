@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bookmark, Check, Maximize2 } from 'lucide-react';
+import {
+  ArrowLeft,
+  Bookmark,
+  Check,
+  ExternalLink,
+  Maximize2,
+  RefreshCw,
+  SlidersHorizontal,
+} from 'lucide-react';
 import type {
   IdPreference,
   MediaItem,
@@ -11,11 +19,14 @@ import {
   buildStreamUrl,
   getAvailableProviders,
   getDefaultProvider,
+  resolvePreferredId,
 } from '../lib/providers';
 import {
   bindTelegramBackButton,
   hapticImpact,
   hapticSelect,
+  isTelegramEnvironment,
+  openExternalUrl,
   unlockTelegramOrientation,
 } from '../lib/telegram';
 import { PosterImage } from './PosterImage';
@@ -63,6 +74,10 @@ export function PlayerView({
   const [idPref, setIdPref] = useState<IdPreference>(
     initialIdPref ?? (item.imdbId ? 'imdb' : 'tmdb')
   );
+  const [overrideId, setOverrideId] = useState('');
+  const [showIdInput, setShowIdInput] = useState(false);
+
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
@@ -72,6 +87,7 @@ export function PlayerView({
     setEpisode(initialEpisode);
     setProvider(initialProvider ?? getDefaultProvider());
     setIdPref(initialIdPref ?? (item.imdbId ? 'imdb' : 'tmdb'));
+    setOverrideId('');
     setIframeLoaded(false);
 
     const controller = new AbortController();
@@ -98,6 +114,23 @@ export function PlayerView({
     return bindTelegramBackButton(true, onBack);
   }, [onBack]);
 
+  const inTelegram = useMemo(() => isTelegramEnvironment(), []);
+
+  const handleOpenInBrowser = () => {
+    const mediaId = resolvePreferredId(details, idPref, overrideId);
+    if (!mediaId) return;
+    hapticImpact('light');
+    const url = new URL(window.location.origin + window.location.pathname);
+    url.searchParams.set('t', details.type);
+    url.searchParams.set('id', mediaId);
+    if (details.type === 'tv') {
+      url.searchParams.set('s', String(Math.max(1, Math.floor(season) || 1)));
+      url.searchParams.set('e', String(Math.max(1, Math.floor(episode) || 1)));
+    }
+    url.searchParams.set('p', provider);
+    openExternalUrl(url.toString());
+  };
+
   const handleFullscreen = () => {
     const iframe = iframeRef.current as
       | (HTMLIFrameElement & {
@@ -105,14 +138,14 @@ export function PlayerView({
         })
       | null;
 
-    // Call requestFullscreen() synchronously first while the tap gesture is still valid
+    // Call requestFullscreen() synchronously first while the user gesture is still valid
     if (iframe?.requestFullscreen) {
       Promise.resolve(iframe.requestFullscreen()).catch(() => {});
     } else if (iframe?.webkitRequestFullscreen) {
       Promise.resolve(iframe.webkitRequestFullscreen()).catch(() => {});
     }
 
-    // Attempt landscape lock and haptic feedback after
+    // Do secondary work after triggering fullscreen
     try {
       const orientation = screen.orientation as ScreenOrientation & {
         lock?: (mode: string) => Promise<void>;
@@ -144,8 +177,9 @@ export function PlayerView({
         season,
         episode,
         idPref,
+        overrideId,
       }),
-    [provider, details, season, episode, idPref]
+    [provider, details, season, episode, idPref, overrideId]
   );
 
   // Persist watch history & mark episode watched whenever stream changes
@@ -157,7 +191,7 @@ export function PlayerView({
 
   useEffect(() => {
     setIframeLoaded(false);
-  }, [streamUrl]);
+  }, [streamUrl, reloadNonce]);
 
   const activeSeasonInfo = useMemo(
     () => seasons.find((s) => s.season === season) ?? seasons[0] ?? null,
@@ -216,7 +250,7 @@ export function PlayerView({
             )}
             <iframe
               ref={iframeRef}
-              key={streamUrl}
+              key={`${streamUrl}:${reloadNonce}`}
               src={streamUrl}
               title={`${details.title} video player`}
               allow="autoplay; encrypted-media; fullscreen *; picture-in-picture; accelerometer; gyroscope; screen-wake-lock"
@@ -229,18 +263,19 @@ export function PlayerView({
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center px-6 text-center">
             <p className="font-display text-lg font-semibold text-white">
-              Stream unavailable
+              Missing stream ID
             </p>
             <p className="mt-1 max-w-md text-[13px] text-[#a1a1aa]">
-              No streaming ID is available for this title right now.
+              Add an IMDb or TMDB ID below to load this title on a streaming server.
             </p>
           </div>
         )}
       </div>
 
-      {/* Server Switcher & Fullscreen */}
-      <div className="mt-4 rounded-2xl border border-white/[0.08] bg-[#121215] p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Controls Bar */}
+      <div className="mt-4 flex flex-col gap-3 rounded-2xl border border-white/[0.08] bg-[#121215] p-4 sm:p-5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          {/* Server Switcher */}
           <div className="flex flex-wrap items-center gap-2">
             <span className="mr-1 text-[12px] font-medium text-[#a1a1aa]">Server</span>
             <div
@@ -271,17 +306,85 @@ export function PlayerView({
             </div>
           </div>
 
-          {streamUrl && (
+          {/* Utility Actions */}
+          <div className="flex flex-wrap items-center gap-2">
+            {streamUrl && (
+              <button
+                type="button"
+                onClick={handleFullscreen}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] whitespace-nowrap shrink-0"
+              >
+                <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Fullscreen
+              </button>
+            )}
+
+            {inTelegram && streamUrl && (
+              <button
+                type="button"
+                onClick={handleOpenInBrowser}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#09090b] px-3.5 text-[13px] font-medium text-white transition-colors hover:border-white/30 hover:bg-white/[0.06] whitespace-nowrap shrink-0"
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                Open in Browser
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={handleFullscreen}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-[#09090b] transition-colors hover:bg-[#e4e4e7] whitespace-nowrap shrink-0"
+              onClick={() => {
+                hapticImpact('light');
+                setReloadNonce((n) => n + 1);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#09090b] px-3.5 text-[13px] font-medium text-[#d4d4d8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
             >
-              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Fullscreen
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Reload
             </button>
-          )}
+
+            <button
+              type="button"
+              onClick={() => setShowIdInput((v) => !v)}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/10 bg-[#09090b] px-3.5 text-[13px] font-medium text-[#d4d4d8] transition-colors hover:border-white/20 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+              Custom ID
+            </button>
+          </div>
         </div>
+
+        {inTelegram && streamUrl && (
+          <p className="text-[12px] text-[#a1a1aa]">
+            Telegram blocks horizontal fullscreen inside embedded players. Rotate your phone or tap <span className="text-white">Open in Browser</span> for full landscape mode.
+          </p>
+        )}
+
+        {/* Optional Custom ID override */}
+        {showIdInput && (
+          <div className="flex flex-col gap-2 border-t border-white/[0.06] pt-3 sm:flex-row sm:items-center">
+            <label htmlFor="override-stream-id" className="text-[12px] text-[#a1a1aa] shrink-0">
+              Override ID (IMDb / TMDB)
+            </label>
+            <input
+              id="override-stream-id"
+              type="text"
+              value={overrideId}
+              onChange={(e) => setOverrideId(e.target.value)}
+              placeholder={details.imdbId || details.tmdbId || 'e.g. tt1375666 or 27205'}
+              className="min-h-[40px] flex-1 rounded-xl border border-white/10 bg-[#09090b] px-3 font-mono text-[13px] text-white placeholder:text-[#71717a]"
+            />
+            {overrideId && (
+              <button
+                type="button"
+                onClick={() => setOverrideId('')}
+                className="min-h-[40px] rounded-xl px-3 text-[12px] font-medium text-[#a1a1aa] hover:text-white whitespace-nowrap shrink-0"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        )}
+
       </div>
 
       {/* Season & Episode Picker for TV Series */}
